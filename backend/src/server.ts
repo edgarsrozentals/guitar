@@ -96,22 +96,24 @@ function loadSongsMetadata() {
     if (fs.existsSync(SONGS_METADATA_FILE)) {
       const data = JSON.parse(fs.readFileSync(SONGS_METADATA_FILE, 'utf-8'))
       for (const song of data) {
-        // Verify audio file still exists
         const audioPath = path.join(AUDIO_DIR, `${song.videoId}.mp3`)
         if (fs.existsSync(audioPath)) {
           song.audioPath = audioPath
           song.audioUrl = `/audio/${song.videoId}.mp3`
-          // Ensure new fields exist (migration for old data)
-          song.chordsByLibrary = song.chordsByLibrary || {}
-          song.analyzedWith = song.analyzedWith || []
-          // Keep chordifyMetadata if present (from Chordify imports)
-          // If we have chords but no chordsByLibrary.essentia, migrate
-          if (song.chords?.length > 0 && !song.chordsByLibrary.essentia) {
-            song.chordsByLibrary.essentia = song.chords
-            song.analyzedWith = ['essentia']
-          }
-          songCache.set(song.videoId, song)
+        } else {
+          // Embed-only song (extraction was blocked / hasn't run yet).
+          song.audioPath = null
+          song.audioUrl = null
         }
+        // Ensure new fields exist (migration for old data)
+        song.chordsByLibrary = song.chordsByLibrary || {}
+        song.analyzedWith = song.analyzedWith || []
+        // If we have chords but no chordsByLibrary.essentia, migrate
+        if (song.chords?.length > 0 && !song.chordsByLibrary.essentia) {
+          song.chordsByLibrary.essentia = song.chords
+          song.analyzedWith = ['essentia']
+        }
+        songCache.set(song.videoId, song)
       }
       console.log(`Loaded ${songCache.size} songs from metadata file`)
     }
@@ -291,6 +293,25 @@ async function getVideoInfo(
     const summary = summarizeYtDlpStderr(stderr)
     console.error(`Error getting video info: ${summary}`, stderr || error)
     throw new VideoMetadataError(summary, stderr)
+  }
+}
+
+// YouTube oEmbed fallback — no auth, works from datacenter IPs.
+// Returns title only (oEmbed doesn't include duration).
+async function getVideoTitleViaOEmbed(videoId: string): Promise<string | null> {
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`
+  const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 8000)
+    const res = await fetch(oembedUrl, { signal: controller.signal })
+    clearTimeout(timer)
+    if (!res.ok) return null
+    const data = (await res.json()) as { title?: string }
+    return data.title?.trim() || null
+  } catch (err) {
+    console.warn(`[oembed] fallback failed for ${videoId}:`, err)
+    return null
   }
 }
 
@@ -597,41 +618,63 @@ app.post('/api/songs/process', async (req, res) => {
     return res.json(cached)
   }
 
+  console.log(`Processing video: ${videoId}`)
+
+  let title: string
+  let duration: number
+  let extractionBlocked = false
+  let blockReason: string | null = null
+
   try {
-    console.log(`Processing video: ${videoId}`)
-
-    // Get video info
-    const { title, duration } = await getVideoInfo(videoId)
+    const info = await getVideoInfo(videoId)
+    title = info.title
+    duration = info.duration
     console.log(`Video info: ${title}, ${duration}s`)
-
-    // Start audio extraction (with progress tracking), then analyze audio
-    void runExtractionPipeline(videoId)
-
-    const songData: SongData = {
-      videoId,
-      title,
-      duration,
-      audioPath: null,
-      audioUrl: null,
-      chords: [], // Empty until real analysis completes
-      chordsByLibrary: {},
-      key: null,
-      tempo: null,
-      analyzedWith: [],
-    }
-
-    // Cache the result
-    songCache.set(videoId, songData)
-
-    res.json(songData)
   } catch (error) {
-    if (error instanceof VideoMetadataError) {
-      console.error(`Metadata fetch failed for ${videoId}: ${error.message}`)
-      return res.status(502).json({ error: error.message })
+    if (!(error instanceof VideoMetadataError)) {
+      console.error('Error processing video:', error)
+      return res.status(500).json({ error: 'Failed to process video' })
     }
-    console.error('Error processing video:', error)
-    res.status(500).json({ error: 'Failed to process video' })
+    // yt-dlp can't reach this video (bot check, region, private, etc.).
+    // Still create the record so the user can play it via the YouTube embed.
+    extractionBlocked = true
+    blockReason = error.message
+    const oembedTitle = await getVideoTitleViaOEmbed(videoId)
+    title = oembedTitle || `YouTube video ${videoId}`
+    duration = 0
+    console.warn(
+      `Metadata fetch failed for ${videoId}: ${error.message}. ` +
+        `Adding song as embed-only (title source: ${oembedTitle ? 'oembed' : 'fallback'}).`,
+    )
   }
+
+  const songData: SongData = {
+    videoId,
+    title,
+    duration,
+    audioPath: null,
+    audioUrl: null,
+    chords: [],
+    chordsByLibrary: {},
+    key: null,
+    tempo: null,
+    analyzedWith: [],
+  }
+
+  songCache.set(videoId, songData)
+
+  if (extractionBlocked) {
+    extractionProgress.set(videoId, {
+      progress: 0,
+      status: 'error',
+      error: blockReason ?? 'Audio extraction unavailable for this video.',
+    })
+    saveSongsMetadata()
+  } else {
+    void runExtractionPipeline(videoId)
+  }
+
+  res.json(songData)
 })
 
 // Get song data

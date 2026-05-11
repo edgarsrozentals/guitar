@@ -5,7 +5,7 @@ import { textInput } from '@lib/ui/css/textInput'
 import { getColor } from '@lib/ui/theme/getters'
 import { useRouter } from 'next/router'
 import { useCallback, useEffect, useState } from 'react'
-import styled from 'styled-components'
+import styled, { css } from 'styled-components'
 
 import { parseYouTubeUrl } from '../chords/youtube/utils/parseYouTubeUrl'
 import { PageContainer } from '../layout/PageContainer'
@@ -224,6 +224,28 @@ const ButtonRow = styled.div`
   margin-top: 24px;
 `
 
+const dangerButton = css`
+  background: ${getColor('alert')};
+  border: none;
+  color: white;
+  &:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+`
+
+const secondaryButton = css`
+  background: transparent;
+  border: 1px solid ${getColor('mist')};
+  color: ${getColor('text')};
+  &:hover {
+    background: ${getColor('mist')};
+  }
+`
+
 const Button = styled.button<{ $variant?: 'danger' }>`
   padding: 10px 20px;
   border-radius: 8px;
@@ -232,21 +254,7 @@ const Button = styled.button<{ $variant?: 'danger' }>`
   cursor: pointer;
   transition: all 0.2s ease;
 
-  ${(props) =>
-    props.$variant === 'danger'
-      ? `
-    background: ${getColor('alert')};
-    border: none;
-    color: white;
-    &:hover:not(:disabled) { filter: brightness(1.1); }
-    &:disabled { opacity: 0.6; cursor: not-allowed; }
-  `
-      : `
-    background: transparent;
-    border: 1px solid ${getColor('mist')};
-    color: ${getColor('text')};
-    &:hover { background: ${getColor('mist')}; }
-  `}
+  ${({ $variant }) => ($variant === 'danger' ? dangerButton : secondaryButton)}
 `
 
 const EmptyState = styled.div`
