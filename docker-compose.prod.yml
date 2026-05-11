@@ -43,7 +43,7 @@ services:
       - ./backend/stems:/app/backend/stems
       - ./backend/lyrics:/app/backend/lyrics
       - ./backend/songs-metadata.json:/app/backend/songs-metadata.json
-      - ./backend/cookies.txt:/app/backend/cookies.txt:ro
+      - ./backend/cookies.txt:/app/backend/cookies.txt
     ports:
       - '127.0.0.1:18568:4568'
     networks:
