@@ -102,6 +102,36 @@ class LalalAIClient {
     return data as UploadResponse
   }
 
+  // Single-stem split: returns the stem plus a "back" track with everything
+  // else. Works on licenses that can't use /split/multistem/ (premium only).
+  async splitSingleStem(
+    sourceId: string,
+    stem: StemType,
+    format: OutputFormat = 'mp3',
+  ): Promise<string> {
+    const requestBody = {
+      source_id: sourceId,
+      presets: { stem, encoder_format: format },
+    }
+
+    console.log('[LALAL] Split request:', JSON.stringify(requestBody, null, 2))
+
+    const response = await fetch(`${LALAL_API_URL}/split/stem_separator/`, {
+      method: 'POST',
+      headers: this.getHeaders('application/json'),
+      body: JSON.stringify(requestBody),
+    })
+
+    if (!response.ok) {
+      const errorText = await response.text()
+      throw new Error(`Split request failed: ${response.status} - ${errorText}`)
+    }
+
+    const data = await response.json()
+    console.log('[LALAL] Split response:', JSON.stringify(data, null, 2))
+    return data.task_id as string
+  }
+
   async splitMultistem(
     sourceId: string,
     stems: StemType[],

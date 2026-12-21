@@ -4,20 +4,20 @@ import path from 'path'
 import { promisify } from 'util'
 
 import { AssemblyAI } from 'assemblyai'
+import cookieParser from 'cookie-parser'
 import cors from 'cors'
 import dotenv from 'dotenv'
 import express from 'express'
 
+import { closeDb } from './db'
 import { createLalalAIClient, LalalAIClient, StemType } from './lalalai'
 import { getUserApiKey } from './lib/apiKeys'
-import { isSupabaseConfigured } from './lib/supabase'
-import { optionalAuth } from './middleware/auth'
-import {
-  userSongsRouter,
-  userSongChordsRouter,
-  userSongStemsRouter,
-  userSongLyricsRouter,
-} from './routes'
+import { runMigrations } from './lib/migrate'
+import { bootstrapAdminIfEmpty } from './lib/userBootstrap'
+import { requireAuth, optionalAuth } from './middleware/auth'
+import adminRouter from './routes/admin'
+import authRouter from './routes/auth'
+import profileRouter from './routes/profile'
 
 // Load environment variables from root .env file
 dotenv.config({ path: path.join(__dirname, '..', '..', '.env') })
@@ -27,8 +27,16 @@ const execAsync = promisify(exec)
 const app = express()
 const PORT = 4568
 
-app.use(cors())
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:4567'
+
+app.use(
+  cors({
+    origin: FRONTEND_ORIGIN,
+    credentials: true,
+  }),
+)
 app.use(express.json({ limit: '5mb' }))
+app.use(cookieParser())
 
 // Directory to store extracted audio files
 const AUDIO_DIR = path.join(__dirname, '..', 'audio')
@@ -88,22 +96,24 @@ function loadSongsMetadata() {
     if (fs.existsSync(SONGS_METADATA_FILE)) {
       const data = JSON.parse(fs.readFileSync(SONGS_METADATA_FILE, 'utf-8'))
       for (const song of data) {
-        // Verify audio file still exists
         const audioPath = path.join(AUDIO_DIR, `${song.videoId}.mp3`)
         if (fs.existsSync(audioPath)) {
           song.audioPath = audioPath
           song.audioUrl = `/audio/${song.videoId}.mp3`
-          // Ensure new fields exist (migration for old data)
-          song.chordsByLibrary = song.chordsByLibrary || {}
-          song.analyzedWith = song.analyzedWith || []
-          // Keep chordifyMetadata if present (from Chordify imports)
-          // If we have chords but no chordsByLibrary.essentia, migrate
-          if (song.chords?.length > 0 && !song.chordsByLibrary.essentia) {
-            song.chordsByLibrary.essentia = song.chords
-            song.analyzedWith = ['essentia']
-          }
-          songCache.set(song.videoId, song)
+        } else {
+          // Embed-only song (extraction was blocked / hasn't run yet).
+          song.audioPath = null
+          song.audioUrl = null
         }
+        // Ensure new fields exist (migration for old data)
+        song.chordsByLibrary = song.chordsByLibrary || {}
+        song.analyzedWith = song.analyzedWith || []
+        // If we have chords but no chordsByLibrary.essentia, migrate
+        if (song.chords?.length > 0 && !song.chordsByLibrary.essentia) {
+          song.chordsByLibrary.essentia = song.chords
+          song.analyzedWith = ['essentia']
+        }
+        songCache.set(song.videoId, song)
       }
       console.log(`Loaded ${songCache.size} songs from metadata file`)
     }
@@ -137,8 +147,12 @@ function saveSongsMetadata() {
 loadSongsMetadata()
 
 // Track extraction progress
-const extractionProgress: Map<string, { progress: number; status: string }> =
-  new Map()
+type ExtractionProgress = {
+  progress: number
+  status: string
+  error?: string
+}
+const extractionProgress: Map<string, ExtractionProgress> = new Map()
 
 // Track stem separation progress
 type StemProgress = {
@@ -222,14 +236,48 @@ type SongData = {
   analyzedWith: ChordLibrary[]
 }
 
-// Get video info using yt-dlp
+class VideoMetadataError extends Error {
+  constructor(
+    message: string,
+    public stderr: string,
+  ) {
+    super(message)
+    this.name = 'VideoMetadataError'
+  }
+}
+
+function summarizeYtDlpStderr(stderr: string): string {
+  const lower = stderr.toLowerCase()
+  if (lower.includes('sign in to confirm') || lower.includes('not a bot')) {
+    return 'YouTube is blocking the server (bot check). The site admin needs to configure cookies.'
+  }
+  if (lower.includes('video unavailable')) return 'Video unavailable'
+  if (lower.includes('private video')) return 'This video is private'
+  if (lower.includes('age')) return 'Age-restricted video'
+  return 'Could not fetch video metadata'
+}
+
+const YT_DLP_COOKIES = process.env.YT_DLP_COOKIES || ''
+function ytDlpCookieArgs(): string[] {
+  if (!YT_DLP_COOKIES) return []
+  if (!fs.existsSync(YT_DLP_COOKIES)) {
+    console.warn(`[yt-dlp] cookies file not found at ${YT_DLP_COOKIES}`)
+    return []
+  }
+  return ['--cookies', YT_DLP_COOKIES]
+}
+function ytDlpCookieFlagShell(): string {
+  const args = ytDlpCookieArgs()
+  return args.length ? `--cookies "${args[1]}"` : ''
+}
+
 async function getVideoInfo(
   videoId: string,
 ): Promise<{ title: string; duration: number }> {
   const url = `https://www.youtube.com/watch?v=${videoId}`
   try {
     const { stdout } = await execAsync(
-      `yt-dlp --print "%(title)s|||%(duration)s" --no-download "${url}"`,
+      `yt-dlp ${ytDlpCookieFlagShell()} --print "%(title)s|||%(duration)s" --no-download "${url}"`,
       { timeout: 30000 },
     )
     const [title, durationStr] = stdout.trim().split('|||')
@@ -238,8 +286,32 @@ async function getVideoInfo(
       duration: parseFloat(durationStr) || 180,
     }
   } catch (error) {
-    console.error('Error getting video info:', error)
-    return { title: 'Unknown Title', duration: 180 }
+    const stderr =
+      error instanceof Error && 'stderr' in error
+        ? String((error as { stderr?: unknown }).stderr ?? '')
+        : ''
+    const summary = summarizeYtDlpStderr(stderr)
+    console.error(`Error getting video info: ${summary}`, stderr || error)
+    throw new VideoMetadataError(summary, stderr)
+  }
+}
+
+// YouTube oEmbed fallback — no auth, works from datacenter IPs.
+// Returns title only (oEmbed doesn't include duration).
+async function getVideoTitleViaOEmbed(videoId: string): Promise<string | null> {
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`
+  const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 8000)
+    const res = await fetch(oembedUrl, { signal: controller.signal })
+    clearTimeout(timer)
+    if (!res.ok) return null
+    const data = (await res.json()) as { title?: string }
+    return data.title?.trim() || null
+  } catch (err) {
+    console.warn(`[oembed] fallback failed for ${videoId}:`, err)
+    return null
   }
 }
 
@@ -332,6 +404,7 @@ function extractAudioWithProgress(videoId: string): Promise<string | null> {
     extractionProgress.set(videoId, { progress: 0, status: 'starting' })
 
     const ytdlp = spawn('yt-dlp', [
+      ...ytDlpCookieArgs(),
       '-x',
       '--audio-format',
       'mp3',
@@ -395,7 +468,7 @@ function extractAudioWithProgress(videoId: string): Promise<string | null> {
         extractionProgress.set(videoId, {
           progress: 0,
           status: 'error',
-          error: `yt-dlp exited with code ${code}`,
+          error: summarizeYtDlpStderr(stderrOutput),
         })
         resolve(null)
       }
@@ -403,37 +476,63 @@ function extractAudioWithProgress(videoId: string): Promise<string | null> {
 
     ytdlp.on('error', (error) => {
       console.error('yt-dlp error:', error)
-      extractionProgress.set(videoId, { progress: 0, status: 'error' })
+      extractionProgress.set(videoId, {
+        progress: 0,
+        status: 'error',
+        error: 'yt-dlp could not start',
+      })
       resolve(null)
     })
   })
 }
 
+async function runExtractionPipeline(videoId: string): Promise<void> {
+  const audioPath = await extractAudioWithProgress(videoId)
+  if (!audioPath) return
+
+  const cached = songCache.get(videoId)
+  if (!cached) return
+
+  cached.audioPath = audioPath
+  cached.audioUrl = `/audio/${videoId}.mp3`
+
+  extractionProgress.set(videoId, { progress: 100, status: 'analyzing' })
+  const analysis = await analyzeAudio(audioPath)
+
+  if (analysis) {
+    cached.chords = analysis.chords
+    cached.chordsByLibrary = { essentia: analysis.chords }
+    cached.key = analysis.key
+    cached.tempo = analysis.tempo
+    cached.analyzedWith = ['essentia']
+    console.log(`Updated ${videoId} with Essentia analysis`)
+    saveSongsMetadata()
+  }
+  extractionProgress.set(videoId, { progress: 100, status: 'complete' })
+}
+
 // API Routes
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    supabase: isSupabaseConfigured(),
-  })
+// Health check (unauthenticated)
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() })
 })
 
 // ============================================
-// CLOUD STORAGE ROUTES (Supabase)
-// These routes require authentication and store data in Supabase
+// AUTH ROUTES (no auth required for login)
 // ============================================
 
-app.use('/api/user-songs', userSongsRouter)
-app.use('/api/user-songs', userSongChordsRouter)
-app.use('/api/user-songs', userSongStemsRouter)
-app.use('/api/user-songs', userSongLyricsRouter)
+app.use('/api/auth', authRouter)
 
-// ============================================
-// LEGACY LOCAL STORAGE ROUTES
-// These routes use local file storage (to be deprecated after migration)
-// ============================================
+// All routes below require authentication
+app.use('/api/profile', profileRouter)
+app.use('/api/admin', adminRouter)
+
+// Gate all /api/songs/* and /api/lyrics/* routes
+app.use('/api/songs', requireAuth)
+app.use('/api/lyrics', requireAuth)
+app.use('/api/chord-libraries', requireAuth)
+app.use('/api/stems', requireAuth)
 
 // List all processed songs
 app.get('/api/songs', (req, res) => {
@@ -519,64 +618,63 @@ app.post('/api/songs/process', async (req, res) => {
     return res.json(cached)
   }
 
+  console.log(`Processing video: ${videoId}`)
+
+  let title: string
+  let duration: number
+  let extractionBlocked = false
+  let blockReason: string | null = null
+
   try {
-    console.log(`Processing video: ${videoId}`)
-
-    // Get video info
-    const { title, duration } = await getVideoInfo(videoId)
+    const info = await getVideoInfo(videoId)
+    title = info.title
+    duration = info.duration
     console.log(`Video info: ${title}, ${duration}s`)
-
-    // Start audio extraction (with progress tracking), then analyze audio
-    extractAudioWithProgress(videoId).then(async (audioPath) => {
-      if (audioPath) {
-        const cached = songCache.get(videoId)
-        if (cached) {
-          cached.audioPath = audioPath
-          cached.audioUrl = `/audio/${videoId}.mp3`
-
-          // Run full audio analysis (chords, key, tempo)
-          extractionProgress.set(videoId, {
-            progress: 100,
-            status: 'analyzing',
-          })
-          const analysis = await analyzeAudio(audioPath)
-
-          if (analysis) {
-            cached.chords = analysis.chords
-            cached.chordsByLibrary = { essentia: analysis.chords }
-            cached.key = analysis.key
-            cached.tempo = analysis.tempo
-            cached.analyzedWith = ['essentia']
-            console.log(`Updated ${videoId} with Essentia analysis`)
-            // Persist metadata
-            saveSongsMetadata()
-          }
-          extractionProgress.set(videoId, { progress: 100, status: 'complete' })
-        }
-      }
-    })
-
-    const songData: SongData = {
-      videoId,
-      title,
-      duration,
-      audioPath: null,
-      audioUrl: null,
-      chords: [], // Empty until real analysis completes
-      chordsByLibrary: {},
-      key: null,
-      tempo: null,
-      analyzedWith: [],
-    }
-
-    // Cache the result
-    songCache.set(videoId, songData)
-
-    res.json(songData)
   } catch (error) {
-    console.error('Error processing video:', error)
-    res.status(500).json({ error: 'Failed to process video' })
+    if (!(error instanceof VideoMetadataError)) {
+      console.error('Error processing video:', error)
+      return res.status(500).json({ error: 'Failed to process video' })
+    }
+    // yt-dlp can't reach this video (bot check, region, private, etc.).
+    // Still create the record so the user can play it via the YouTube embed.
+    extractionBlocked = true
+    blockReason = error.message
+    const oembedTitle = await getVideoTitleViaOEmbed(videoId)
+    title = oembedTitle || `YouTube video ${videoId}`
+    duration = 0
+    console.warn(
+      `Metadata fetch failed for ${videoId}: ${error.message}. ` +
+        `Adding song as embed-only (title source: ${oembedTitle ? 'oembed' : 'fallback'}).`,
+    )
   }
+
+  const songData: SongData = {
+    videoId,
+    title,
+    duration,
+    audioPath: null,
+    audioUrl: null,
+    chords: [],
+    chordsByLibrary: {},
+    key: null,
+    tempo: null,
+    analyzedWith: [],
+  }
+
+  songCache.set(videoId, songData)
+
+  if (extractionBlocked) {
+    extractionProgress.set(videoId, {
+      progress: 0,
+      status: 'error',
+      error: blockReason ?? 'Audio extraction unavailable for this video.',
+    })
+    saveSongsMetadata()
+  } else {
+    void runExtractionPipeline(videoId)
+  }
+
+  res.json(songData)
 })
 
 // Get song data
@@ -626,6 +724,71 @@ app.get('/api/songs/:videoId/progress', (req, res) => {
 
   res.json({ progress: 0, status: 'not_started', audioUrl: null })
 })
+
+// Retry extraction (used when initial extraction failed or never started)
+app.post('/api/songs/:videoId/extract', async (req, res) => {
+  const { videoId } = req.params
+  if (!songCache.has(videoId)) {
+    return res.status(404).json({ error: 'Song not found' })
+  }
+
+  const audioPath = path.join(AUDIO_DIR, `${videoId}.mp3`)
+  if (fs.existsSync(audioPath)) {
+    return res.json({ progress: 100, status: 'complete' })
+  }
+
+  const current = extractionProgress.get(videoId)
+  if (
+    current &&
+    current.status !== 'error' &&
+    current.status !== 'not_started' &&
+    current.status !== 'complete'
+  ) {
+    return res.json(current)
+  }
+
+  extractionProgress.set(videoId, { progress: 0, status: 'starting' })
+  void runExtractionPipeline(videoId)
+  res.json({ progress: 0, status: 'starting' })
+})
+
+// Upload an mp3 downloaded elsewhere (e.g. with scripts/yt-audio.sh on a home
+// machine) for when YouTube blocks yt-dlp on this server.
+app.post(
+  '/api/songs/:videoId/audio',
+  express.raw({
+    type: ['audio/*', 'application/octet-stream'],
+    limit: '100mb',
+  }),
+  (req, res) => {
+    const { videoId } = req.params
+    if (!/^[\w-]{11}$/.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid videoId' })
+    }
+    if (!songCache.has(videoId)) {
+      return res.status(404).json({ error: 'Song not found' })
+    }
+
+    const body: unknown = req.body
+    if (!Buffer.isBuffer(body) || body.length < 1024) {
+      return res.status(400).json({ error: 'Expected an mp3 file as the body' })
+    }
+    const isMp3 =
+      body.subarray(0, 3).toString('latin1') === 'ID3' ||
+      (body[0] === 0xff && (body[1] & 0xe0) === 0xe0)
+    if (!isMp3) {
+      return res.status(400).json({ error: 'File is not an mp3' })
+    }
+
+    fs.mkdirSync(AUDIO_DIR, { recursive: true })
+    fs.writeFileSync(path.join(AUDIO_DIR, `${videoId}.mp3`), body)
+    console.log(`Audio uploaded for ${videoId} (${body.length} bytes)`)
+
+    extractionProgress.set(videoId, { progress: 100, status: 'analyzing' })
+    void runExtractionPipeline(videoId)
+    res.json({ progress: 100, status: 'analyzing' })
+  },
+)
 
 // Server-Sent Events for progress streaming
 app.get('/api/songs/:videoId/progress/stream', (req, res) => {
@@ -1517,9 +1680,13 @@ async function separateStems(
     console.log(`[Stems] Starting separation for stems: ${stems.join(', ')}`)
     stemProgress.set(videoId, { progress: 10, status: 'processing' })
 
-    const taskId = await client.splitMultistem(uploadResult.id, stems, {
-      format: 'mp3',
-    })
+    // One stem → single-stem API (multistem requires a premium LALAL license)
+    const taskId =
+      stems.length === 1
+        ? await client.splitSingleStem(uploadResult.id, stems[0])
+        : await client.splitMultistem(uploadResult.id, stems, {
+            format: 'mp3',
+          })
 
     stemProgress.set(videoId, {
       progress: 15,
@@ -1984,17 +2151,18 @@ async function generateLyrics(
   }
 }
 
-// Serve extracted audio files
-app.use('/audio', express.static(AUDIO_DIR))
+// Serve extracted audio files (auth-gated)
+app.use('/audio', requireAuth, express.static(AUDIO_DIR))
 
-// Serve separated stem files
-app.use('/stems', express.static(STEMS_DIR))
+// Serve separated stem files (auth-gated)
+app.use('/stems', requireAuth, express.static(STEMS_DIR))
 
-// Serve lyrics files
-app.use('/lyrics', express.static(LYRICS_DIR))
+// Serve lyrics files (auth-gated)
+app.use('/lyrics', requireAuth, express.static(LYRICS_DIR))
 
-// Only start the server if this file is run directly (not imported for testing)
-if (process.env.NODE_ENV !== 'test') {
+async function startServer(): Promise<void> {
+  await runMigrations()
+  await bootstrapAdminIfEmpty()
   app.listen(PORT, () => {
     console.log(`Backend server running at http://localhost:${PORT}`)
     console.log(`Audio files directory: ${AUDIO_DIR}`)
@@ -2006,6 +2174,13 @@ if (process.env.NODE_ENV !== 'test') {
     console.log(
       `AssemblyAI API: ${ENV_ASSEMBLYAI_API_KEY ? 'Env key configured' : 'No env key (user keys supported via Profile)'}`,
     )
+  })
+}
+
+if (process.env.NODE_ENV !== 'test') {
+  startServer().catch((error) => {
+    console.error('Failed to start server:', error)
+    closeDb().finally(() => process.exit(1))
   })
 }
 

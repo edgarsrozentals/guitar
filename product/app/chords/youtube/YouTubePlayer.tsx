@@ -34,7 +34,7 @@ type YouTubePlayerProps = {
   onPlayStateChange?: (isPlaying: boolean) => void
   onSeek?: (timeMs: number) => void
   onSeekPreview?: (timeMs: number) => void // Called during drag to preview position
-  muteVideo?: boolean // Mute YouTube video (used when stems are playing)
+  muteVideo?: boolean // Mute YouTube video (stems playing, or user muted)
 }
 
 const Container = styled.div`
@@ -164,13 +164,15 @@ export const YouTubePlayer = forwardRef<
     onSeekPreviewRef.current?.(seconds * 1000)
   }, [])
 
-  // Mute YouTube video when stems are playing (one-way: only force mute when muteVideo is true)
-  // Don't auto-unmute - let user control that manually
+  // The parent owns the video's mute state (muted while stems play, or when
+  // the user mutes playback). Re-applied whenever the player drifts from it.
+  const { setMuted } = controls
   useEffect(() => {
-    if (muteVideo && !playerState.isMuted) {
-      controls.toggleMute()
+    if (!playerState.isReady) return
+    if (playerState.isMuted !== !!muteVideo) {
+      setMuted(!!muteVideo)
     }
-  }, [muteVideo, playerState.isMuted, controls])
+  }, [muteVideo, playerState.isReady, playerState.isMuted, setMuted])
 
   // Expose player controls to parent via ref
   useImperativeHandle(

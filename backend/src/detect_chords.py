@@ -102,8 +102,12 @@ def detect_chords(audio_path: str, settings: dict = None) -> list:
         harmonics=cfg['harmonics'],
         nonLinear=cfg['nonLinear']
     )
+    # hopSize must match the HPCP hop, or the averaging window is not
+    # windowSize seconds (default hopSize=2048 made it twice as long)
     chordsDetection = es.ChordsDetection(
-        windowSize=cfg['windowSize']
+        windowSize=cfg['windowSize'],
+        hopSize=hop_size,
+        sampleRate=sample_rate
     )
     rms = es.RMS()
 

@@ -7,7 +7,6 @@ import { ChordQuality } from '@product/core/chords/chordTypes'
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import styled from 'styled-components'
 
-import { useAuth } from '../../state/auth/AuthProvider'
 import {
   useSongSettings,
   type StemType,
@@ -31,13 +30,11 @@ const CAGED_SHAPES: CAGEDShapeName[] = ['C', 'A', 'G', 'E', 'D']
 
 import { ChordComparison } from './ChordComparison'
 import { ChordTimeline } from './ChordTimeline'
-import { useSaveToLibrary } from './hooks'
 import { PLAYBACK_RATES } from './PlaybackControls'
-import { SaveToLibraryButton } from './SaveToLibraryButton'
 import { YouTubePlayer, type YouTubePlayerHandle } from './YouTubePlayer'
 import { YouTubeUrlInput } from './YouTubeUrlInput'
 
-const BACKEND_URL = 'http://localhost:4568'
+const BACKEND_URL = ''
 
 type ProcessingStatus = 'idle' | 'loading' | 'processing' | 'ready' | 'error'
 
@@ -170,6 +167,7 @@ type ExtractionProgress = {
   progress: number
   status: string
   audioUrl: string | null
+  error?: string
 }
 
 type StemInfo = {
@@ -837,6 +835,16 @@ const SeparateButton = styled.button`
     opacity: 0.5;
     cursor: not-allowed;
   }
+`
+
+const ExtractionErrorBanner = styled.div`
+  background: rgba(255, 59, 48, 0.1);
+  border: 1px solid ${getColor('alert')};
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 13px;
+  color: ${getColor('text')};
+  line-height: 1.4;
 `
 
 const StemProgressBar = styled.div`
@@ -1868,16 +1876,8 @@ function getUrlVideoId(): string | null {
 export function YouTubeChordPlayer({
   onKeyDetected,
 }: YouTubeChordPlayerProps = {}) {
-  const { session } = useAuth()
-
-  // Helper to build auth headers for backend requests
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    const headers: Record<string, string> = {}
-    if (session?.access_token) {
-      headers['Authorization'] = `Bearer ${session.access_token}`
-    }
-    return headers
-  }, [session?.access_token])
+  // Cookie-based auth - browser sends cookie automatically, no headers needed
+  const getAuthHeaders = useCallback((): Record<string, string> => ({}), [])
 
   // Initialize videoId from URL on client
   const [videoId, setVideoId] = useState<string | null>(null)
@@ -1887,6 +1887,7 @@ export function YouTubeChordPlayer({
   const [currentTimeSeconds, setCurrentTimeSeconds] = useState(0)
   const [extractionProgress, setExtractionProgress] =
     useState<ExtractionProgress | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   // Song settings - persisted per user per song via Supabase
   const {
@@ -1912,13 +1913,13 @@ export function YouTubeChordPlayer({
     stemVolumes,
     stemMuted,
     masterStemsVolume,
-    activeLibrary,
+    activeLibrary: storedActiveLibrary,
     enabledLibraries,
     useBackingTrack,
     snapToBeats,
     useBeatSyncDetection,
     essentiaSettings,
-    hiddenTimelines,
+    hiddenTimelines: storedHiddenTimelines,
   } = songSettings
 
   // Stem separation state (not persisted - depends on backend processing status)
@@ -1928,6 +1929,24 @@ export function YouTubeChordPlayer({
 
   // Chord library A/B testing state (chordsByLibrary is fetched from backend, not persisted)
   const [chordsByLibrary, setChordsByLibrary] = useState<ChordsByLibrary>({})
+
+  // The stored active library defaults to Chordify, which a freshly added
+  // song has no data for. Fall back to the first library that does have
+  // chords, and make sure its timeline is visible.
+  const libraryHasChords = (library: ChordLibrary) =>
+    (chordsByLibrary[library]?.length ?? 0) > 0 ||
+    (library === 'essentia' && (songData?.chords?.length ?? 0) > 0)
+  const activeLibrary = libraryHasChords(storedActiveLibrary)
+    ? storedActiveLibrary
+    : (CHORD_LIBRARIES.find((lib) => libraryHasChords(lib.id))?.id ??
+      storedActiveLibrary)
+  const hiddenTimelines = useMemo(
+    () =>
+      storedHiddenTimelines[activeLibrary]
+        ? { ...storedHiddenTimelines, [activeLibrary]: false }
+        : storedHiddenTimelines,
+    [storedHiddenTimelines, activeLibrary],
+  )
   const [chordifyMetadata, setChordifyMetadata] =
     useState<ChordifyMetadata | null>(null)
   const [analysisProgress, setAnalysisProgress] = useState<
@@ -2028,24 +2047,6 @@ export function YouTubeChordPlayer({
     }
   }, [isDragging, handleMouseMove, handleMouseUp])
 
-  // Cloud library integration
-  const {
-    isAuthenticated,
-    isSaved,
-    canSave,
-    saveStatus,
-    error: saveError,
-    saveToLibrary,
-  } = useSaveToLibrary({
-    metadata: songData
-      ? {
-          videoId: songData.videoId,
-          title: songData.title,
-          durationSeconds: songData.duration,
-        }
-      : null,
-  })
-
   // Stem audio playback refs
   const stemAudioRefs = useRef<Record<string, HTMLAudioElement>>({})
 
@@ -2084,6 +2085,7 @@ export function YouTubeChordPlayer({
   const [playbackVolume, setPlaybackVolume] = useState(100)
   const [playbackMuted, setPlaybackMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
+  const playbackRateRef = useRef(1)
 
   // YouTube player ref for controlling playback
   const playerRef = useRef<YouTubePlayerHandle>(null)
@@ -2265,8 +2267,13 @@ export function YouTubeChordPlayer({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId: urlVideoId }),
       })
-        .then((response) => {
-          if (!response.ok) throw new Error('Failed to process video')
+        .then(async (response) => {
+          if (!response.ok) {
+            const body = (await response.json().catch(() => ({}))) as {
+              error?: string
+            }
+            throw new Error(body.error || 'Failed to process video')
+          }
           return response.json()
         })
         .then((data: SongData) => {
@@ -2290,8 +2297,9 @@ export function YouTubeChordPlayer({
           }
           startProgressPolling(urlVideoId)
         })
-        .catch((error) => {
+        .catch((error: Error) => {
           console.error('Error auto-loading video:', error)
+          setLoadError(error.message)
           setStatus('error')
         })
     }
@@ -2305,6 +2313,7 @@ export function YouTubeChordPlayer({
       setSongData(null)
       setCurrentChord(null)
       setExtractionProgress(null)
+      setLoadError(null)
       setActiveTab('audio')
       lastChordRef.current = null
 
@@ -2316,7 +2325,10 @@ export function YouTubeChordPlayer({
         })
 
         if (!response.ok) {
-          throw new Error('Failed to process video')
+          const body = (await response.json().catch(() => ({}))) as {
+            error?: string
+          }
+          throw new Error(body.error || 'Failed to process video')
         }
 
         const data: SongData = await response.json()
@@ -2344,6 +2356,9 @@ export function YouTubeChordPlayer({
         startProgressPolling(newVideoId)
       } catch (error) {
         console.error('Error processing video:', error)
+        setLoadError(
+          error instanceof Error ? error.message : 'Failed to process video',
+        )
         setStatus('error')
       }
     },
@@ -2376,8 +2391,78 @@ export function YouTubeChordPlayer({
     setExtractionProgress(null)
     setStemProgress(null)
     setLyricsState({ status: 'empty' })
+    setLoadError(null)
     lastChordRef.current = null
   }, [])
+
+  const handleRetryExtraction = useCallback(async () => {
+    if (!videoId) return
+    setExtractionProgress({
+      progress: 0,
+      status: 'starting',
+      audioUrl: null,
+    })
+    try {
+      const response = await fetch(
+        `${BACKEND_URL}/api/songs/${videoId}/extract`,
+        { method: 'POST' },
+      )
+      if (!response.ok) {
+        const body = (await response.json().catch(() => ({}))) as {
+          error?: string
+        }
+        throw new Error(body.error || 'Failed to start extraction')
+      }
+      startProgressPolling(videoId)
+    } catch (error) {
+      setExtractionProgress({
+        progress: 0,
+        status: 'error',
+        audioUrl: null,
+        error:
+          error instanceof Error ? error.message : 'Failed to start extraction',
+      })
+    }
+  }, [videoId, startProgressPolling])
+
+  // Upload an mp3 downloaded locally (scripts/yt-audio.sh) when the server
+  // can't reach YouTube itself.
+  const handleUploadAudio = useCallback(
+    async (file: File) => {
+      if (!videoId) return
+      setExtractionProgress({
+        progress: 0,
+        status: 'starting',
+        audioUrl: null,
+      })
+      try {
+        const response = await fetch(
+          `${BACKEND_URL}/api/songs/${videoId}/audio`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'audio/mpeg' },
+            body: file,
+          },
+        )
+        if (!response.ok) {
+          const body = (await response.json().catch(() => ({}))) as {
+            error?: string
+          }
+          throw new Error(body.error || 'Failed to upload audio')
+        }
+        startProgressPolling(videoId)
+      } catch (error) {
+        setExtractionProgress({
+          progress: 0,
+          status: 'error',
+          audioUrl: null,
+          error:
+            error instanceof Error ? error.message : 'Failed to upload audio',
+        })
+      }
+    },
+    [videoId, startProgressPolling],
+  )
 
   // Poll for stem separation progress
   const pollStemProgress = useCallback(async (vid: string) => {
@@ -3023,6 +3108,25 @@ export function YouTubeChordPlayer({
     }
   }, [videoId])
 
+  // Effective volume of one stem: its own slider and mute, scaled by the main
+  // playback volume/mute (the YouTube video itself is silent while stems play)
+  const getStemVolume = useCallback(
+    (type: string) =>
+      playbackMuted || allStemsMuted || stemMuted[type]
+        ? 0
+        : (stemVolumes[type] ?? 1) *
+          (masterStemsVolume / 100) *
+          (playbackVolume / 100),
+    [
+      playbackMuted,
+      allStemsMuted,
+      stemMuted,
+      stemVolumes,
+      masterStemsVolume,
+      playbackVolume,
+    ],
+  )
+
   // Initialize audio elements when stems become available
   useEffect(() => {
     if (
@@ -3039,11 +3143,21 @@ export function YouTubeChordPlayer({
       const audio = new Audio()
       audio.src = `${BACKEND_URL}/stems/${videoId}/${stem.type}.mp3`
       audio.preload = 'auto'
-      audio.volume = stemVolumes[stem.type] || 1
-      audio.muted = stemMuted[stem.type] || false
+      audio.volume = getStemVolume(stem.type)
+      audio.playbackRate = playbackRateRef.current
       audioRefs[stem.type] = audio
     }
     stemAudioRefs.current = audioRefs
+
+    // Stems arrived mid-playback: join in, and resync on the next time update
+    if (isPlayingRef.current) {
+      lastSyncTimeRef.current = -Infinity
+      Object.values(audioRefs).forEach((audio) => {
+        audio.play().catch(() => {
+          // Ignore autoplay errors
+        })
+      })
+    }
 
     // Cleanup function
     return () => {
@@ -3058,14 +3172,10 @@ export function YouTubeChordPlayer({
 
   // Update audio volumes when volume state changes
   useEffect(() => {
-    const masterMultiplier = masterStemsVolume / 100
     Object.entries(stemAudioRefs.current).forEach(([type, audio]) => {
-      audio.volume =
-        allStemsMuted || stemMuted[type]
-          ? 0
-          : (stemVolumes[type] || 1) * masterMultiplier
+      audio.volume = getStemVolume(type)
     })
-  }, [stemVolumes, stemMuted, allStemsMuted, masterStemsVolume])
+  }, [getStemVolume])
 
   // Toggle all stems mute (used by video player mute button)
   const handleToggleAllStemsMute = useCallback(() => {
@@ -3089,6 +3199,8 @@ export function YouTubeChordPlayer({
     (playing: boolean) => {
       isPlayingRef.current = playing
       setIsPlaying(playing)
+      // Force a stem resync on the first time update after (re)starting
+      if (playing) lastSyncTimeRef.current = -Infinity
       Object.values(stemAudioRefs.current).forEach((audio) => {
         if (playing) {
           audio.play().catch(() => {
@@ -3143,23 +3255,24 @@ export function YouTubeChordPlayer({
   const handlePlaybackVolumeChange = useCallback((volume: number) => {
     setPlaybackVolume(volume)
     playerRef.current?.setVolume(volume)
+    // Moving the slider up from a muted state unmutes
+    if (volume > 0) setPlaybackMuted(false)
   }, [])
 
-  // Handle playback mute toggle
+  // Handle playback mute toggle. The video's own mute follows via the
+  // muteVideo prop; stems follow via getStemVolume.
   const handlePlaybackMuteToggle = useCallback(() => {
-    setPlaybackMuted((prev) => {
-      const newMuted = !prev
-      if (newMuted !== playerRef.current?.isMuted()) {
-        playerRef.current?.toggleMute()
-      }
-      return newMuted
-    })
+    setPlaybackMuted((prev) => !prev)
   }, [])
 
-  // Handle playback rate change
+  // Handle playback rate change (stems must follow or they drift from the video)
   const handlePlaybackRateChange = useCallback((rate: number) => {
     setPlaybackRate(rate)
+    playbackRateRef.current = rate
     playerRef.current?.setPlaybackRate(rate)
+    Object.values(stemAudioRefs.current).forEach((audio) => {
+      audio.playbackRate = rate
+    })
   }, [])
 
   // Cleanup stem polling on unmount
@@ -3300,14 +3413,15 @@ export function YouTubeChordPlayer({
 
       setCurrentTimeSeconds(timeSeconds)
 
-      // Sync stem audio every 2 seconds to prevent drift
+      // Check stem audio against the video clock every second; chords follow
+      // the video, so audible stems must stay within ~0.15s of it
       if (
         isPlayingRef.current &&
-        Math.abs(timeSeconds - lastSyncTimeRef.current) > 2
+        Math.abs(timeSeconds - lastSyncTimeRef.current) > 1
       ) {
         lastSyncTimeRef.current = timeSeconds
         Object.values(stemAudioRefs.current).forEach((audio) => {
-          if (Math.abs(audio.currentTime - timeSeconds) > 0.3) {
+          if (Math.abs(audio.currentTime - timeSeconds) > 0.15) {
             audio.currentTime = timeSeconds
           }
         })
@@ -3345,9 +3459,18 @@ export function YouTubeChordPlayer({
   )
 
   const isLoading = status === 'loading' || status === 'processing'
+  const extractionFailed = extractionProgress?.status === 'error'
   const showExtractionProgress =
-    extractionProgress && extractionProgress.status !== 'complete'
+    extractionProgress &&
+    extractionProgress.status !== 'complete' &&
+    !extractionFailed
   const audioUrl = extractionProgress?.audioUrl || songData?.audioUrl
+  const canRetryExtraction =
+    !!videoId &&
+    !audioUrl &&
+    (extractionFailed ||
+      !extractionProgress ||
+      extractionProgress.status === 'not_started')
 
   // Get tab status for showing ready/not-ready indicators
   const getTabStatus = useCallback(
@@ -3448,13 +3571,9 @@ export function YouTubeChordPlayer({
   const renderStemsContent = () => {
     // Inner content based on state
     const renderInnerContent = () => {
-      // No audio extracted yet
+      // Audio not yet extracted — keep stems column quiet (no placeholder)
       if (!audioUrl) {
-        return (
-          <TabPlaceholder>
-            Extract audio first to enable stem separation
-          </TabPlaceholder>
-        )
+        return null
       }
 
       // Stems already available
@@ -3469,7 +3588,9 @@ export function YouTubeChordPlayer({
                   min="0"
                   max="1"
                   step="0.01"
-                  value={stemMuted[stem.type] ? 0 : stemVolumes[stem.type] || 1}
+                  value={
+                    stemMuted[stem.type] ? 0 : (stemVolumes[stem.type] ?? 1)
+                  }
                   onChange={(e) =>
                     handleVolumeChange(stem.type, parseFloat(e.target.value))
                   }
@@ -4330,8 +4451,40 @@ export function YouTubeChordPlayer({
               </ProgressContainer>
             )}
 
+            {/* Extraction failure */}
+            {extractionFailed && (
+              <ExtractionErrorBanner>
+                {extractionProgress?.error ||
+                  'Audio extraction failed. Try again.'}
+              </ExtractionErrorBanner>
+            )}
+
+            {/* Retry button when no audio yet and nothing in flight */}
+            {canRetryExtraction && (
+              <SeparateButton onClick={handleRetryExtraction}>
+                {extractionFailed ? 'Retry extraction' : 'Start extraction'}
+              </SeparateButton>
+            )}
+
+            {/* Manual upload: mp3 downloaded on your own machine */}
+            {canRetryExtraction && (
+              <SeparateButton as="label">
+                Upload mp3 instead
+                <input
+                  type="file"
+                  accept=".mp3,audio/mpeg"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    event.target.value = ''
+                    if (file) void handleUploadAudio(file)
+                  }}
+                />
+              </SeparateButton>
+            )}
+
             {/* Audio download link */}
-            {audioUrl ? (
+            {audioUrl && (
               <VStack gap={8}>
                 <DownloadLink
                   href={`${BACKEND_URL}${audioUrl}`}
@@ -4346,11 +4499,7 @@ export function YouTubeChordPlayer({
                   {audioUrl}
                 </TimeDisplay>
               </VStack>
-            ) : !showExtractionProgress ? (
-              <TabPlaceholder>
-                Audio will be available after extraction
-              </TabPlaceholder>
-            ) : null}
+            )}
           </VStack>
         )
       case 'fretboard':
@@ -4395,6 +4544,13 @@ export function YouTubeChordPlayer({
             </VideoInfo>
           )}
 
+          {/* Load failure (e.g. metadata fetch blocked by YouTube) */}
+          {videoId && !songData && status === 'error' && (
+            <ExtractionErrorBanner>
+              {loadError || 'Could not load this video.'}
+            </ExtractionErrorBanner>
+          )}
+
           {/* Video title row - full width */}
           {videoId && songData && (
             <VideoTitleRow>
@@ -4409,14 +4565,6 @@ export function YouTubeChordPlayer({
                 </svg>
               </YouTubeLink>
               <VideoTitle>{songData.title}</VideoTitle>
-              <SaveToLibraryButton
-                isAuthenticated={isAuthenticated}
-                isSaved={isSaved}
-                canSave={canSave}
-                isSaving={saveStatus === 'saving'}
-                error={saveError}
-                onSave={saveToLibrary}
-              />
               {audioUrl && (
                 <DownloadIconButton
                   href={`${BACKEND_URL}${audioUrl}`}
@@ -4457,8 +4605,9 @@ export function YouTubeChordPlayer({
                   onSeek={handleYouTubeSeek}
                   onSeekPreview={handleSeekPreview}
                   muteVideo={
-                    stemProgress?.status === 'complete' &&
-                    !!stemProgress.stems?.length
+                    playbackMuted ||
+                    (stemProgress?.status === 'complete' &&
+                      !!stemProgress.stems?.length)
                   }
                 />
               </VideoSection>
