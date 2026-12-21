@@ -1913,13 +1913,13 @@ export function YouTubeChordPlayer({
     stemVolumes,
     stemMuted,
     masterStemsVolume,
-    activeLibrary,
+    activeLibrary: storedActiveLibrary,
     enabledLibraries,
     useBackingTrack,
     snapToBeats,
     useBeatSyncDetection,
     essentiaSettings,
-    hiddenTimelines,
+    hiddenTimelines: storedHiddenTimelines,
   } = songSettings
 
   // Stem separation state (not persisted - depends on backend processing status)
@@ -1929,6 +1929,24 @@ export function YouTubeChordPlayer({
 
   // Chord library A/B testing state (chordsByLibrary is fetched from backend, not persisted)
   const [chordsByLibrary, setChordsByLibrary] = useState<ChordsByLibrary>({})
+
+  // The stored active library defaults to Chordify, which a freshly added
+  // song has no data for. Fall back to the first library that does have
+  // chords, and make sure its timeline is visible.
+  const libraryHasChords = (library: ChordLibrary) =>
+    (chordsByLibrary[library]?.length ?? 0) > 0 ||
+    (library === 'essentia' && (songData?.chords?.length ?? 0) > 0)
+  const activeLibrary = libraryHasChords(storedActiveLibrary)
+    ? storedActiveLibrary
+    : (CHORD_LIBRARIES.find((lib) => libraryHasChords(lib.id))?.id ??
+      storedActiveLibrary)
+  const hiddenTimelines = useMemo(
+    () =>
+      storedHiddenTimelines[activeLibrary]
+        ? { ...storedHiddenTimelines, [activeLibrary]: false }
+        : storedHiddenTimelines,
+    [storedHiddenTimelines, activeLibrary],
+  )
   const [chordifyMetadata, setChordifyMetadata] =
     useState<ChordifyMetadata | null>(null)
   const [analysisProgress, setAnalysisProgress] = useState<
@@ -2067,6 +2085,7 @@ export function YouTubeChordPlayer({
   const [playbackVolume, setPlaybackVolume] = useState(100)
   const [playbackMuted, setPlaybackMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
+  const playbackRateRef = useRef(1)
 
   // YouTube player ref for controlling playback
   const playerRef = useRef<YouTubePlayerHandle>(null)
@@ -2405,6 +2424,45 @@ export function YouTubeChordPlayer({
       })
     }
   }, [videoId, startProgressPolling])
+
+  // Upload an mp3 downloaded locally (scripts/yt-audio.sh) when the server
+  // can't reach YouTube itself.
+  const handleUploadAudio = useCallback(
+    async (file: File) => {
+      if (!videoId) return
+      setExtractionProgress({
+        progress: 0,
+        status: 'starting',
+        audioUrl: null,
+      })
+      try {
+        const response = await fetch(
+          `${BACKEND_URL}/api/songs/${videoId}/audio`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'audio/mpeg' },
+            body: file,
+          },
+        )
+        if (!response.ok) {
+          const body = (await response.json().catch(() => ({}))) as {
+            error?: string
+          }
+          throw new Error(body.error || 'Failed to upload audio')
+        }
+        startProgressPolling(videoId)
+      } catch (error) {
+        setExtractionProgress({
+          progress: 0,
+          status: 'error',
+          audioUrl: null,
+          error:
+            error instanceof Error ? error.message : 'Failed to upload audio',
+        })
+      }
+    },
+    [videoId, startProgressPolling],
+  )
 
   // Poll for stem separation progress
   const pollStemProgress = useCallback(async (vid: string) => {
@@ -3050,6 +3108,25 @@ export function YouTubeChordPlayer({
     }
   }, [videoId])
 
+  // Effective volume of one stem: its own slider and mute, scaled by the main
+  // playback volume/mute (the YouTube video itself is silent while stems play)
+  const getStemVolume = useCallback(
+    (type: string) =>
+      playbackMuted || allStemsMuted || stemMuted[type]
+        ? 0
+        : (stemVolumes[type] ?? 1) *
+          (masterStemsVolume / 100) *
+          (playbackVolume / 100),
+    [
+      playbackMuted,
+      allStemsMuted,
+      stemMuted,
+      stemVolumes,
+      masterStemsVolume,
+      playbackVolume,
+    ],
+  )
+
   // Initialize audio elements when stems become available
   useEffect(() => {
     if (
@@ -3066,11 +3143,21 @@ export function YouTubeChordPlayer({
       const audio = new Audio()
       audio.src = `${BACKEND_URL}/stems/${videoId}/${stem.type}.mp3`
       audio.preload = 'auto'
-      audio.volume = stemVolumes[stem.type] || 1
-      audio.muted = stemMuted[stem.type] || false
+      audio.volume = getStemVolume(stem.type)
+      audio.playbackRate = playbackRateRef.current
       audioRefs[stem.type] = audio
     }
     stemAudioRefs.current = audioRefs
+
+    // Stems arrived mid-playback: join in, and resync on the next time update
+    if (isPlayingRef.current) {
+      lastSyncTimeRef.current = -Infinity
+      Object.values(audioRefs).forEach((audio) => {
+        audio.play().catch(() => {
+          // Ignore autoplay errors
+        })
+      })
+    }
 
     // Cleanup function
     return () => {
@@ -3085,14 +3172,10 @@ export function YouTubeChordPlayer({
 
   // Update audio volumes when volume state changes
   useEffect(() => {
-    const masterMultiplier = masterStemsVolume / 100
     Object.entries(stemAudioRefs.current).forEach(([type, audio]) => {
-      audio.volume =
-        allStemsMuted || stemMuted[type]
-          ? 0
-          : (stemVolumes[type] || 1) * masterMultiplier
+      audio.volume = getStemVolume(type)
     })
-  }, [stemVolumes, stemMuted, allStemsMuted, masterStemsVolume])
+  }, [getStemVolume])
 
   // Toggle all stems mute (used by video player mute button)
   const handleToggleAllStemsMute = useCallback(() => {
@@ -3116,6 +3199,8 @@ export function YouTubeChordPlayer({
     (playing: boolean) => {
       isPlayingRef.current = playing
       setIsPlaying(playing)
+      // Force a stem resync on the first time update after (re)starting
+      if (playing) lastSyncTimeRef.current = -Infinity
       Object.values(stemAudioRefs.current).forEach((audio) => {
         if (playing) {
           audio.play().catch(() => {
@@ -3170,23 +3255,24 @@ export function YouTubeChordPlayer({
   const handlePlaybackVolumeChange = useCallback((volume: number) => {
     setPlaybackVolume(volume)
     playerRef.current?.setVolume(volume)
+    // Moving the slider up from a muted state unmutes
+    if (volume > 0) setPlaybackMuted(false)
   }, [])
 
-  // Handle playback mute toggle
+  // Handle playback mute toggle. The video's own mute follows via the
+  // muteVideo prop; stems follow via getStemVolume.
   const handlePlaybackMuteToggle = useCallback(() => {
-    setPlaybackMuted((prev) => {
-      const newMuted = !prev
-      if (newMuted !== playerRef.current?.isMuted()) {
-        playerRef.current?.toggleMute()
-      }
-      return newMuted
-    })
+    setPlaybackMuted((prev) => !prev)
   }, [])
 
-  // Handle playback rate change
+  // Handle playback rate change (stems must follow or they drift from the video)
   const handlePlaybackRateChange = useCallback((rate: number) => {
     setPlaybackRate(rate)
+    playbackRateRef.current = rate
     playerRef.current?.setPlaybackRate(rate)
+    Object.values(stemAudioRefs.current).forEach((audio) => {
+      audio.playbackRate = rate
+    })
   }, [])
 
   // Cleanup stem polling on unmount
@@ -3327,14 +3413,15 @@ export function YouTubeChordPlayer({
 
       setCurrentTimeSeconds(timeSeconds)
 
-      // Sync stem audio every 2 seconds to prevent drift
+      // Check stem audio against the video clock every second; chords follow
+      // the video, so audible stems must stay within ~0.15s of it
       if (
         isPlayingRef.current &&
-        Math.abs(timeSeconds - lastSyncTimeRef.current) > 2
+        Math.abs(timeSeconds - lastSyncTimeRef.current) > 1
       ) {
         lastSyncTimeRef.current = timeSeconds
         Object.values(stemAudioRefs.current).forEach((audio) => {
-          if (Math.abs(audio.currentTime - timeSeconds) > 0.3) {
+          if (Math.abs(audio.currentTime - timeSeconds) > 0.15) {
             audio.currentTime = timeSeconds
           }
         })
@@ -3501,7 +3588,9 @@ export function YouTubeChordPlayer({
                   min="0"
                   max="1"
                   step="0.01"
-                  value={stemMuted[stem.type] ? 0 : stemVolumes[stem.type] || 1}
+                  value={
+                    stemMuted[stem.type] ? 0 : (stemVolumes[stem.type] ?? 1)
+                  }
                   onChange={(e) =>
                     handleVolumeChange(stem.type, parseFloat(e.target.value))
                   }
@@ -4377,6 +4466,23 @@ export function YouTubeChordPlayer({
               </SeparateButton>
             )}
 
+            {/* Manual upload: mp3 downloaded on your own machine */}
+            {canRetryExtraction && (
+              <SeparateButton as="label">
+                Upload mp3 instead
+                <input
+                  type="file"
+                  accept=".mp3,audio/mpeg"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    event.target.value = ''
+                    if (file) void handleUploadAudio(file)
+                  }}
+                />
+              </SeparateButton>
+            )}
+
             {/* Audio download link */}
             {audioUrl && (
               <VStack gap={8}>
@@ -4499,8 +4605,9 @@ export function YouTubeChordPlayer({
                   onSeek={handleYouTubeSeek}
                   onSeekPreview={handleSeekPreview}
                   muteVideo={
-                    stemProgress?.status === 'complete' &&
-                    !!stemProgress.stems?.length
+                    playbackMuted ||
+                    (stemProgress?.status === 'complete' &&
+                      !!stemProgress.stems?.length)
                   }
                 />
               </VideoSection>

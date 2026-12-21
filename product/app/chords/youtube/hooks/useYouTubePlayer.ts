@@ -65,6 +65,7 @@ export type YouTubePlayerControls = {
   setPlaybackRate: (rate: number) => void
   setVolume: (volume: number) => void
   toggleMute: () => void
+  setMuted: (muted: boolean) => void
 }
 
 type UseYouTubePlayerOptions = {
@@ -333,7 +334,8 @@ export function useYouTubePlayer({
         typeof playerRef.current.setVolume === 'function'
       ) {
         playerRef.current.setVolume(volume)
-        setState((prev) => ({ ...prev, volume, isMuted: volume === 0 }))
+        // Volume and mute are independent in the YouTube API
+        setState((prev) => ({ ...prev, volume }))
       }
     }, []),
 
@@ -347,6 +349,20 @@ export function useYouTubePlayer({
         playerRef.current.mute()
         setState((prev) => ({ ...prev, isMuted: true }))
       }
+    }, []),
+
+    // Idempotent mute: always applies to the real player, whatever our state says
+    setMuted: useCallback((muted: boolean) => {
+      if (!playerRef.current || typeof playerRef.current.mute !== 'function')
+        return
+      if (muted) {
+        playerRef.current.mute()
+      } else {
+        playerRef.current.unMute()
+      }
+      setState((prev) =>
+        prev.isMuted === muted ? prev : { ...prev, isMuted: muted },
+      )
     }, []),
   }
 

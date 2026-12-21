@@ -752,6 +752,44 @@ app.post('/api/songs/:videoId/extract', async (req, res) => {
   res.json({ progress: 0, status: 'starting' })
 })
 
+// Upload an mp3 downloaded elsewhere (e.g. with scripts/yt-audio.sh on a home
+// machine) for when YouTube blocks yt-dlp on this server.
+app.post(
+  '/api/songs/:videoId/audio',
+  express.raw({
+    type: ['audio/*', 'application/octet-stream'],
+    limit: '100mb',
+  }),
+  (req, res) => {
+    const { videoId } = req.params
+    if (!/^[\w-]{11}$/.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid videoId' })
+    }
+    if (!songCache.has(videoId)) {
+      return res.status(404).json({ error: 'Song not found' })
+    }
+
+    const body: unknown = req.body
+    if (!Buffer.isBuffer(body) || body.length < 1024) {
+      return res.status(400).json({ error: 'Expected an mp3 file as the body' })
+    }
+    const isMp3 =
+      body.subarray(0, 3).toString('latin1') === 'ID3' ||
+      (body[0] === 0xff && (body[1] & 0xe0) === 0xe0)
+    if (!isMp3) {
+      return res.status(400).json({ error: 'File is not an mp3' })
+    }
+
+    fs.mkdirSync(AUDIO_DIR, { recursive: true })
+    fs.writeFileSync(path.join(AUDIO_DIR, `${videoId}.mp3`), body)
+    console.log(`Audio uploaded for ${videoId} (${body.length} bytes)`)
+
+    extractionProgress.set(videoId, { progress: 100, status: 'analyzing' })
+    void runExtractionPipeline(videoId)
+    res.json({ progress: 100, status: 'analyzing' })
+  },
+)
+
 // Server-Sent Events for progress streaming
 app.get('/api/songs/:videoId/progress/stream', (req, res) => {
   const { videoId } = req.params
@@ -1642,9 +1680,13 @@ async function separateStems(
     console.log(`[Stems] Starting separation for stems: ${stems.join(', ')}`)
     stemProgress.set(videoId, { progress: 10, status: 'processing' })
 
-    const taskId = await client.splitMultistem(uploadResult.id, stems, {
-      format: 'mp3',
-    })
+    // One stem → single-stem API (multistem requires a premium LALAL license)
+    const taskId =
+      stems.length === 1
+        ? await client.splitSingleStem(uploadResult.id, stems[0])
+        : await client.splitMultistem(uploadResult.id, stems, {
+            format: 'mp3',
+          })
 
     stemProgress.set(videoId, {
       progress: 15,
